@@ -78,13 +78,13 @@ export class SharedFolderWatcher {
     void this.scanLocalFolder()
   }
 
-  /** Scan all existing files in the shared folder and add them to the Yjs file tree */
-  private async scanLocalFolder(): Promise<void> {
-    const folder = this.vault.getAbstractFileByPath(this.sharedFolderPath)
+  /** Scan all existing files in the shared folder (or a subtree of it) and add them to the Yjs file tree */
+  private async scanLocalFolder(root?: TFolder): Promise<void> {
+    const folder = root ?? this.vault.getAbstractFileByPath(this.sharedFolderPath)
     if (!folder || !(folder instanceof TFolder)) return
 
     const files = this.collectFiles(folder)
-    debugLog(`[teams] Scanning ${files.length} existing files in ${this.sharedFolderPath}`)
+    debugLog(`[teams] Scanning ${files.length} existing files in ${folder.path}`)
 
     for (const file of files) {
       if (this.isConfigFile(file.path)) continue
@@ -144,16 +144,7 @@ export class SharedFolderWatcher {
       } else if (syncMode === 'crdt') {
         this.fileTree.addOrUpdateFile(relativePath, entry)
         // Seed the Yjs doc with the file's current content
-        if (this.initialCrdtCallback) {
-          try {
-            const content = await this.vault.cachedRead(file)
-            if (content) {
-              this.initialCrdtCallback(entry.fileId, relativePath, content)
-            }
-          } catch (err) {
-            console.error(`[teams] Failed to read CRDT file for seeding: ${file.path}`, err)
-          }
-        }
+        await this.seedCrdtFromDisk(file, entry.fileId, relativePath)
       } else {
         this.fileTree.addOrUpdateFile(relativePath, entry)
       }
@@ -161,7 +152,24 @@ export class SharedFolderWatcher {
 
     await this.localizeAttachmentsInScannedMarkdown(files)
 
-    debugLog(`[teams] Initial scan complete for ${this.sharedFolderPath}`)
+    debugLog(`[teams] Initial scan complete for ${folder.path}`)
+  }
+
+  /**
+   * Seed the Yjs doc for a CRDT file with its current on-disk content.
+   * The seed callback only applies when the doc is still empty after initial
+   * sync, so this is safe to call for files that are already synced.
+   */
+  private async seedCrdtFromDisk(file: TFile, fileId: string, relativePath: string): Promise<void> {
+    if (!this.initialCrdtCallback) return
+    try {
+      const content = await this.vault.cachedRead(file)
+      if (content) {
+        this.initialCrdtCallback(fileId, relativePath, content)
+      }
+    } catch (err) {
+      console.error(`[teams] Failed to read CRDT file for seeding: ${file.path}`, err)
+    }
   }
 
   /** Recursively collect all files and folders under a folder */
@@ -199,6 +207,11 @@ export class SharedFolderWatcher {
     } else {
       this.fileTree.addOrUpdateFile(relativePath, entry)
       if (syncMode === 'crdt' && file instanceof TFile) {
+        // Files can enter the shared folder with existing content (moved in
+        // from elsewhere in the vault, or created by an external tool). Seed
+        // that content into the Yjs doc; without this only the file tree
+        // entry syncs and collaborators receive an empty note.
+        void this.seedCrdtFromDisk(file, entry.fileId, relativePath)
         this.scheduleAttachmentLocalization(file)
       }
     }
@@ -287,7 +300,13 @@ export class SharedFolderWatcher {
       }
       // Moved out of shared folder — treat as delete
       const oldRelative = oldPath.slice(this.sharedFolderPath.length + 1)
-      this.fileTree.removeFile(oldRelative)
+      if (file instanceof TFolder) {
+        // Obsidian fires a single rename event for the folder; remove its
+        // entire subtree so contained files do not linger remotely.
+        this.fileTree.removeSubtree(oldRelative)
+      } else {
+        this.fileTree.removeFile(oldRelative)
+      }
     } else if (!wasInShared && isInShared) {
       if (this.isRootRebindRename?.(oldPath, newPath)) {
         debugLog(`[teams] Ignored local rename during shared-root rebind: ${oldPath} -> ${newPath}`)
@@ -295,6 +314,11 @@ export class SharedFolderWatcher {
       }
       // Moved into shared folder — treat as create
       this.onLocalCreate(file)
+      if (file instanceof TFolder) {
+        // Obsidian fires a single rename event for the folder; scan the
+        // subtree so contained files are registered and seeded as well.
+        void this.scanLocalFolder(file)
+      }
     }
   }
 

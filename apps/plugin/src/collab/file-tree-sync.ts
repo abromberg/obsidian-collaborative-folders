@@ -79,6 +79,26 @@ export class FileTreeSync {
     })
   }
 
+  /** Atomic directory removal: delete the directory entry and every entry under it. */
+  removeSubtree(dir: string): void {
+    const prefix = `${dir}/`
+    const toDelete: string[] = []
+
+    for (const relativePath of this.fileTree.keys()) {
+      if (relativePath === dir || relativePath.startsWith(prefix)) {
+        toDelete.push(relativePath)
+      }
+    }
+
+    if (toDelete.length === 0) return
+
+    this.ydoc.transact(() => {
+      for (const relativePath of toDelete) {
+        this.fileTree.delete(relativePath)
+      }
+    })
+  }
+
   /** Atomic rename: delete old key, set new key in a single transaction */
   renameFile(oldPath: string, newPath: string): void {
     if (oldPath === newPath) return
