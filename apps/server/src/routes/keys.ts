@@ -133,6 +133,12 @@ keysRouter.put(
     }
 
     const db = getDb()
+    const existing = db
+      .prepare('SELECT public_key, algorithm FROM client_identity_keys WHERE client_id = ?')
+      .get(actor.clientId) as { public_key: string; algorithm: string } | undefined
+    const keyChanged =
+      !existing || existing.public_key !== publicKey || existing.algorithm !== algorithm
+
     db.prepare(
       `
       INSERT INTO client_identity_keys (
@@ -146,7 +152,8 @@ keysRouter.put(
     `
     ).run(actor.clientId, publicKey, algorithm)
 
-    writeAuditEvent(db, {
+    // Clients re-register their key on every connect; only audit real changes.
+    if (keyChanged) writeAuditEvent(db, {
       folderId: req.params.id,
       actorClientId: actor.clientId,
       eventType: 'client_key_registered',
