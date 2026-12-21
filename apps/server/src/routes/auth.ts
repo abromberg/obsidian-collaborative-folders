@@ -10,6 +10,7 @@ import {
 } from '../security/refresh-tokens.js'
 import { writeAuditEvent } from '../security/audit.js'
 import { incrementSecurityMetric } from '../security/metrics.js'
+import { createRateLimiter } from '../security/rate-limit.js'
 
 interface RefreshRequestBody {
   refreshToken?: string
@@ -23,8 +24,15 @@ interface MemberRow {
 
 export const authRouter: ReturnType<typeof Router> = Router()
 
+const refreshRateLimiter = createRateLimiter({
+  name: 'auth-refresh',
+  windowMs: 60_000,
+  maxRequests: Number(process.env.AUTH_REFRESH_MAX_PER_MINUTE || 30),
+  keyFn: (req) => String(req.ip || 'unknown'),
+})
+
 /** POST /api/auth/refresh — rotate refresh token and mint a fresh access token. */
-authRouter.post('/refresh', (req: Request<unknown, unknown, RefreshRequestBody>, res: Response) => {
+authRouter.post('/refresh', refreshRateLimiter, (req: Request<unknown, unknown, RefreshRequestBody>, res: Response) => {
   try {
     const { refreshToken } = req.body
     if (!refreshToken) {
@@ -42,9 +50,11 @@ authRouter.post('/refresh', (req: Request<unknown, unknown, RefreshRequestBody>,
 
     if (row.revoked_at) {
       if (row.revoked_reason === 'rotated' || row.revoked_reason === 'family_replay') {
-        revokeRefreshTokenFamily(db, row.family_id, 'family_replay')
+        const newlyRevoked = revokeRefreshTokenFamily(db, row.family_id, 'family_replay')
         incrementSecurityMetric('revoked_token_use_attempt_count')
-        writeAuditEvent(db, {
+        // Audit only the replay that actually kills live tokens in the family. A client
+        // stuck retrying an already-dead token would otherwise write a row per request.
+        if (newlyRevoked > 0) writeAuditEvent(db, {
           folderId: row.folder_id,
           actorClientId: row.client_id,
           eventType: 'token_refresh_replay',

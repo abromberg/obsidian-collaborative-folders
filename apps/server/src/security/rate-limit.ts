@@ -7,6 +7,7 @@ interface WindowCounter {
   startedAt: number
   count: number
   amount: number
+  violationLogged?: boolean
 }
 
 const counters = new Map<string, WindowCounter>()
@@ -45,6 +46,12 @@ export function createRateLimiter(options: {
     if (bucket.count >= options.maxRequests) {
       const retryAfter = retryAfterSeconds(bucket, options.windowMs)
       incrementSecurityMetric('rate_limited_count')
+      if (bucket.violationLogged) {
+        res.setHeader('Retry-After', String(retryAfter))
+        res.status(429).json({ error: 'Rate limit exceeded', retryAfterSeconds: retryAfter })
+        return
+      }
+      bucket.violationLogged = true
       const actor = (req as { actor?: { clientId?: string } }).actor
       const body = (req.body || {}) as Record<string, unknown>
       const folderId =
